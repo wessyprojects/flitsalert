@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FlitsAlert</title>
+<meta name="claude:search" content="A phone web app that shows the speed limit of the road you are driving on and warns when a speed camera is ahead. The panel is green within the limit, orange up to 5 km/h over and red beyond that. Has a demo drive. A Flitsmeister-style warner using GPS and OpenStreetMap.">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&family=Barlow+Condensed:wght@700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e6ebef;--panel:#fff;--ink:#14212e;--mute:#546576;--btn:#1454a4;--btn-ink:#fff;--warn:#ff8c1a;--warn-ink:#1a0d00;--ok:#187a3d;--ok-ink:#fff;--over:#c9201a;--over-ink:#fff;--sign:#fff;--sign-ink:#111;--ring:#d3231b;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d141b;--panel:#18232e;--ink:#eef3f7;--mute:#98a9b8;--btn:#4c94e8;--btn-ink:#06111d;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0d141b;--panel:#18232e;--ink:#eef3f7;--mute:#98a9b8;--btn:#4c94e8;--btn-ink:#06111d;color-scheme:dark}
+*{box-sizing:inherit;margin:0}
+html,body{height:100%}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{background:var(--bg);color:var(--ink);font:400 16px/1.4 Barlow,system-ui,sans-serif}
+main{max-width:28rem;min-height:100%;margin:auto;padding:1rem;display:flex;flex-direction:column;gap:.75rem}
+header{display:flex;justify-content:space-between;gap:1rem}
+h1{font-size:1.1rem}
+#status,footer{color:var(--mute);font-size:.9rem}
+section{flex:1;display:flex;flex-direction:column;justify-content:center;background:var(--panel);border-radius:1.25rem;padding:1.5rem}
+h2{font-size:1.5rem;font-weight:600}
+.big{font:700 7.5rem/1 "Barlow Condensed","Arial Narrow",sans-serif;font-variant-numeric:tabular-nums}
+.big small{font-size:2.5rem;margin-left:.3rem}
+.road{height:.7rem;border:2px solid currentColor;border-radius:1rem;overflow:hidden;margin-top:1rem}
+#fill{height:100%;width:0;background:currentColor}
+body[data-state="ok"] section{background:var(--ok);color:var(--ok-ink)}
+body[data-state="warn"] section{background:var(--warn);color:var(--warn-ink)}
+body[data-state="over"] section{background:var(--over);color:var(--over-ink)}
+.drive{display:flex;align-items:center;justify-content:space-between;padding:0 .5rem}
+.sign{width:7rem;height:7rem;border-radius:50%;border:.8rem solid var(--ring);background:var(--sign);color:var(--sign-ink);display:grid;place-items:center;font:700 3.2rem "Barlow Condensed","Arial Narrow",sans-serif}
+.speed{text-align:right}
+.speed .big{font-size:5.5rem}
+.buttons{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+button{font:600 1.1rem Barlow,system-ui,sans-serif;min-height:3.5rem;border-radius:.8rem;border:2px solid var(--btn);background:none;color:var(--ink);cursor:pointer}
+#go{grid-column:1/-1;background:var(--btn);color:var(--btn-ink)}
+</style>
+</head>
+<body data-state="calm">
+<main>
+<header><h1>FlitsAlert</h1><p id="status">Not started</p></header>
+<section>
+  <h2 id="head" aria-live="polite">Ready to drive</h2>
+  <p class="big" id="dist">–</p>
+  <div class="road"><div id="fill"></div></div>
+</section>
+<div class="drive">
+  <div class="sign" id="lim" aria-label="Speed limit">–</div>
+  <div class="speed"><p class="big" id="speed">0</p><p>km/h, your speed</p></div>
+</div>
+<div class="buttons">
+  <button id="go">Start GPS</button>
+  <button id="demo">Demo drive</button>
+  <button id="mute" aria-pressed="false">Sound on</button>
+</div>
+<footer>Speed limits and cameras © OpenStreetMap contributors. Road signs always count. Keep your phone in a mount.</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), D2R=Math.PI/180,
+  SERVERS=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+let cams=[],roads=[],roadId=null,cand=null,hits=0,done=null,watch=null,timer=null,prev=null,course=0,
+    center=null,loading=false,nextTry=0,srv=0,mapMsg='',lastOver=0,sound=true,ac=null,lock=null,run=0;
+
+const wrap=a=>((a+540)%360)-180;
+// Distance to a point, split into "ahead" and "sideways" parts
+function rel(f,c){
+  const dn=(c.lat-f.lat)*111320, de=(c.lon-f.lon)*111320*Math.cos(f.lat*D2R), p=f.course*D2R;
+  return {d:Math.hypot(de,dn), along:de*Math.sin(p)+dn*Math.cos(p), cross:de*Math.cos(p)-dn*Math.sin(p)};
+}
+function warnDist(v,lim){
+  let d=v*12; const vl=lim/3.6;
+  if(lim&&v>vl) d+=(v*v-vl*vl)/3;
+  return Math.min(Math.max(d,200),1200);
+}
+function beep(n){
+  if(!sound||!ac) return;
+  for(let i=0;i<n;i++){
+    const o=ac.createOscillator(), g=ac.createGain(), t=ac.currentTime+i*.22;
+    o.frequency.value=1400; g.gain.value=.3;
+    o.connect(g).connect(ac.destination); o.start(t); o.stop(t+.14);
+  }
+  navigator.vibrate?.(200);
+}
+
+// Find the road you are on and return its speed limit (0 = unknown)
+function limitHere(f){
+  const kx=111320*Math.cos(f.lat*D2R);
+  let best=null,back=false,score=99;
+  for(const w of roads){
+    const t=w.tags, g=w.geometry,
+      one=t.oneway==='-1'?-1:(t.oneway==='yes'||t.junction==='roundabout'||t.highway==='motorway')?1:0;
+    for(let i=1;i<g.length;i++){
+      const ax=(g[i-1].lon-f.lon)*kx, ay=(g[i-1].lat-f.lat)*111320,
+        dx=(g[i].lon-f.lon)*kx-ax, dy=(g[i].lat-f.lat)*111320-ay,
+        u=Math.max(0,Math.min(1,-(ax*dx+ay*dy)/(dx*dx+dy*dy||1))),
+        d=Math.hypot(ax+u*dx,ay+u*dy);
+      if(d>30) continue;
+      let a=Math.abs(wrap(f.course-Math.atan2(dx,dy)/D2R));
+      const rev=a>90;
+      if(rev) a=180-a;
+      if(a>35 || (one===1&&rev) || (one===-1&&!rev)) continue;
+      const s=d+a*.3-(w.id===roadId?8:0);
+      if(s<score){ score=s; best=w; back=rev; }
+    }
+  }
+  if(!best){ roadId=null; return 0; }
+  roadId=best.id;
+  const t=best.tags;
+  let v=parseInt(t[back?'maxspeed:backward':'maxspeed:forward']||t.maxspeed);
+  // Motorways often have a different limit by time of day
+  const m=t['maxspeed:conditional']?.match(/^\s*(\d+)\s*@\s*\(?(\d\d):(\d\d)\s*-\s*(\d\d):(\d\d)/);
+  if(m){
+    const now=new Date(), n=now.getHours()*60+now.getMinutes(), a=m[2]*60+ +m[3], b=m[4]*60+ +m[5];
+    if(a<b ? n>=a&&n<b : n>=a||n<b) v=+m[1];
+  }
+  return v||(t.highway==='living_street'?15:0);
+}
+
+function onFix(f,limit){
+  let next=null;
+  if(f.v>=3) for(const c of cams){
+    const r=rel(f,c);
+    if(r.d<2000 && r.along>0 && Math.abs(r.cross)<30+.15*r.along && (!next||r.d<next.r.d)) next={c,r};
+  }
+  const near=next && next.r.d<=warnDist(f.v,next.c.limit||limit);
+  hits=near?(next.c.id===cand?hits+1:1):0;
+  cand=near?next.c.id:null;
+  if(hits===2 && done?.id!==next.c.id){ done=next.c; beep(3); lastOver=Date.now(); }
+  if(done && rel(f,done).d>1500) done=null;
+  const warning=near && done?.id===next.c.id;
+
+  const kmh=Math.round(f.v*3.6);
+  const state=!limit?'calm':kmh>limit+5?'over':kmh>limit?'warn':'ok';
+  if(warning && state==='over' && Date.now()-lastOver>3000){ lastOver=Date.now(); beep(1); }
+  document.body.dataset.state=state;
+  $('head').textContent=warning?(state==='over'?'Slow down, camera ahead':'Speed camera ahead'):next?'Next camera':'No camera ahead';
+  if(!next) $('dist').textContent='–';
+  else {
+    const km=next.r.d>=1000;
+    $('dist').innerHTML=(km?(next.r.d/1000).toFixed(1):Math.round(next.r.d/10)*10)+'<small>'+(km?'km':'m')+'</small>';
+  }
+  $('fill').style.width=next?Math.max(0,100-next.r.d/10)+'%':'0';
+  $('lim').textContent=limit||'–';
+  $('speed').textContent=kmh;
+}
+
+function stop(){
+  run++; document.body.dataset.state='calm';
+  clearInterval(timer);
+  if(watch!==null) navigator.geolocation.clearWatch(watch);
+  watch=null; cams=[]; roads=[]; roadId=cand=done=prev=center=null; hits=nextTry=0; loading=false; mapMsg='';
+  lock?.release().catch(()=>{}); lock=null;
+}
+function audio(){ try{ ac??=new AudioContext(); ac.resume(); }catch{} }
+function keepAwake(){ navigator.wakeLock?.request('screen').then(l=>lock=l).catch(()=>{}); }
+
+// Fetch roads and cameras just ahead of you from OpenStreetMap
+async function loadMap(f){
+  if(loading || Date.now()<nextTry || (center && rel(f,center).d<900)) return;
+  loading=true; const mine=run;
+  const ahead=f.v>10?700:0, p=f.course*D2R,
+    lat=f.lat+ahead*Math.cos(p)/111320, lon=f.lon+ahead*Math.sin(p)/(111320*Math.cos(f.lat*D2R));
+  nextTry=Date.now()+20000;
+  try{
+    const q=`[out:json][timeout:15];(node[highway=speed_camera](around:4000,${lat},${lon});way[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$"](around:1500,${lat},${lon}););out geom qt;`;
+    const res=await fetch(SERVERS[srv],{method:'POST',body:new URLSearchParams({data:q}),signal:AbortSignal.timeout(20000)});
+    if(!res.ok) throw new Error(res.status);
+    const els=(await res.json()).elements;
+    if(mine!==run) return;
+    roads=els.filter(e=>e.type==='way'&&e.geometry);
+    cams=els.filter(e=>e.type==='node').map(e=>({id:e.id,lat:e.lat,lon:e.lon,limit:parseInt(e.tags?.maxspeed)||0}));
+    center={lat,lon}; mapMsg='';
+  }catch{
+    if(mine!==run) return;
+    srv=1-srv; nextTry=Date.now()+30000; mapMsg='Map server busy, retrying';
+  }
+  loading=false;
+}
+
+$('go').onclick=()=>{
+  stop(); audio();
+  if(!navigator.geolocation){ $('status').textContent='This browser has no GPS'; return; }
+  $('status').textContent='Searching for GPS'; $('head').textContent='Waiting for GPS';
+  keepAwake();
+  watch=navigator.geolocation.watchPosition(p=>{
+    const c=p.coords, f={lat:c.latitude,lon:c.longitude,v:c.speed,course};
+    if(c.accuracy>50){ $('status').textContent='Weak GPS signal'; return; }
+    if(!prev) prev={...f,t:p.timestamp};
+    const m=rel(f,prev), dt=(p.timestamp-prev.t)/1000;
+    if(f.v==null) f.v=dt>0?m.d/dt:0;
+    if(c.heading!=null && !isNaN(c.heading) && f.v>=3) course=c.heading;
+    else if(m.d>15) course=Math.atan2((f.lon-prev.lon)*Math.cos(f.lat*D2R),f.lat-prev.lat)/D2R;
+    if(m.d>15 || c.speed!=null) prev={...f,t:p.timestamp};
+    f.course=course;
+    loadMap(f); onFix(f,limitHere(f));
+    $('status').textContent=mapMsg||(center?'GPS ±'+Math.round(c.accuracy)+' m':'Loading map');
+  },()=>{ $('status').textContent='GPS unavailable. Try the demo drive'; },
+  {enableHighAccuracy:true,maximumAge:0});
+};
+$('demo').onclick=()=>{
+  stop(); audio();
+  const cam={id:1,lat:51.92,lon:4.48,limit:50};
+  cams=[cam]; let d=900;
+  $('status').textContent='Demo drive, faster than real life';
+  timer=setInterval(()=>{
+    const limit=d>-20?50:30, kmh=d>650?46:d>450?53:d>120?62:d>-20?47:28;
+    d-=kmh/3.6*.5;
+    onFix({lat:cam.lat-d/111320,lon:cam.lon,v:kmh/3.6,course:0},limit);
+    if(d<-120){ clearInterval(timer); $('status').textContent='Demo finished'; }
+  },200);
+};
+$('mute').onclick=e=>{
+  sound=!sound;
+  e.target.textContent=sound?'Sound on':'Sound off';
+  e.target.setAttribute('aria-pressed',!sound);
+};
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && watch!==null) keepAwake(); });
+</script>
+</body>
+</html>
